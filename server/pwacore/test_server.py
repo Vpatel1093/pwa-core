@@ -221,6 +221,23 @@ class AppSettingsTest(unittest.TestCase):
             server.make_server = real
         self.assertEqual(seen["port"], 8766)
 
+    def test_main_passes_the_apps_csp_and_referrer_policy_on(self):
+        seen = {}
+
+        def fake_make_server(*args, **kwargs):
+            seen.update(kwargs)
+            raise server.WrongApp("stop here")
+
+        real = server.make_server
+        server.make_server = fake_make_server
+        try:
+            with self.assertRaises(SystemExit):
+                server.main([], csp={"img-src": ["https://img.example"]}, referrer_policy="strict-origin")
+        finally:
+            server.make_server = real
+        self.assertEqual(seen["referrer_policy"], "strict-origin")
+        self.assertEqual(seen["csp"], {"img-src": ["https://img.example"]})
+
     def test_serve_hint_uses_the_same_number_for_the_tailnet_https_port(self):
         hint = server.serve_hint(8766, "m.t.ts.net")
         self.assertIn("tailscale serve --bg --https=8766 8766", hint)
@@ -907,6 +924,7 @@ class AppHooksValidationTest(unittest.TestCase):
             "script-src blob": {"script-src": ["blob:"]},
             "script-src https scheme": {"script-src": ["https:"]},
             "script-src star": {"script-src": ["*"]},
+            "script-src wildcard host": {"script-src": ["https://*.github.io"]},
             "script-src http": {"script-src": ["http://x.example"]},
         }
         for label, csp in cases.items():
@@ -932,8 +950,8 @@ class AppHooksValidationTest(unittest.TestCase):
         self.assertTrue(csp.endswith("frame-ancestors 'none'"))
 
     def test_script_src_starts_from_self_and_keeps_the_rest_locked(self):
-        csp = server.build_csp({"script-src": ["https://*.lib.example", "https://cdn.example"]})
-        self.assertIn("script-src 'self' https://*.lib.example https://cdn.example;", csp)
+        csp = server.build_csp({"script-src": ["https://lib.example", "https://cdn.example"]})
+        self.assertIn("script-src 'self' https://lib.example https://cdn.example;", csp)
         self.assertEqual(csp.count("script-src"), 1)
         self.assertIn("default-src 'self';", csp)
         self.assertNotIn("worker-src", csp)

@@ -99,7 +99,8 @@ BASE_CSP = (
     ("frame-ancestors", ("'none'",)),
 )
 # A script from elsewhere can do anything the app can, so script-src takes
-# https origins only (no 'unsafe-eval', 'unsafe-inline', blob: or nonce), for
+# exact https hosts only (no *. wildcard, which takes in anyone's site on a
+# shared host; no 'unsafe-eval', 'unsafe-inline', blob: or nonce), for
 # an app that loads a vendor library, such as a maps SDK, from its own host.
 # No worker-src (workers must be same-origin anyway). Loosen only with a reason.
 CSP_EXTENDABLE = ("img-src", "connect-src", "font-src", "media-src", "style-src", "frame-src", "script-src")
@@ -127,6 +128,8 @@ def build_csp(extra=None):
         for src in sources:
             if not isinstance(src, str) or not CSP_SOURCE_RE.fullmatch(src):
                 raise BadHooks(f"csp: {src!r} in {directive} is not an https origin such as https://img.example")
+            if directive == "script-src" and "*" in src:
+                raise BadHooks(f"csp: {src!r} in script-src: name each host, no *. wildcard")
     policy = [(d, list(srcs)) for d, srcs in BASE_CSP]
     for directive in CSP_EXTENDABLE:
         if directive not in extra:
@@ -143,8 +146,9 @@ def build_csp(extra=None):
 
 # The default sends no Referer at all. An app may pick another policy from
 # this list, for an API key restricted by referrer: each sends at most the
-# origin to another site, and nothing over plain http. Not "origin",
-# "origin-when-cross-origin" (they send it over http too) or "unsafe-url" /
+# origin to another site, and nothing from an https page to an http one (a
+# page served over plain http still sends its origin). Not "origin",
+# "origin-when-cross-origin" (they send it on that downgrade too) or "unsafe-url" /
 # "no-referrer-when-downgrade" (they send the full URL to other sites).
 REFERRER_POLICIES = ("no-referrer", "same-origin", "strict-origin", "strict-origin-when-cross-origin")
 
