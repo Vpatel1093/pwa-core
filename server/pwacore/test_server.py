@@ -762,11 +762,18 @@ class AppHooksValidationTest(unittest.TestCase):
     """An app passes its own routes (a factory called once at startup) and extra
     CSP sources. Anything off is refused at startup, not on the first request."""
 
-    def make(self, routes=None, csp=None):
+    def make(self, routes=None, csp=None, **hooks):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         httpd = server.make_server(
-            "127.0.0.1", 0, Path(tmp.name) / "data" / "e.db", Path(tmp.name), quiet=True, routes=routes, csp=csp
+            "127.0.0.1",
+            0,
+            Path(tmp.name) / "data" / "e.db",
+            Path(tmp.name),
+            quiet=True,
+            routes=routes,
+            csp=csp,
+            **hooks,
         )
         self.addCleanup(httpd.store.close)
         self.addCleanup(httpd.server_close)
@@ -874,7 +881,6 @@ class AppHooksValidationTest(unittest.TestCase):
 
     def test_bad_csp_extras_are_refused_at_startup(self):
         cases = {
-            "script-src": {"script-src": ["https://x.example"]},
             "default-src": {"default-src": ["https://x.example"]},
             "worker-src": {"worker-src": ["https://x.example"]},
             "object-src": {"object-src": ["https://x.example"]},
@@ -895,6 +901,13 @@ class AppHooksValidationTest(unittest.TestCase):
             "a string, not a list": {"img-src": "https://x.example"},
             "empty list": {"img-src": []},
             "not a dict": [("img-src", ["https://x.example"])],
+            # script-src takes https origins only: never a keyword, a scheme or *.
+            "script-src unsafe-eval": {"script-src": ["'unsafe-eval'"]},
+            "script-src unsafe-inline": {"script-src": ["'unsafe-inline'"]},
+            "script-src blob": {"script-src": ["blob:"]},
+            "script-src https scheme": {"script-src": ["https:"]},
+            "script-src star": {"script-src": ["*"]},
+            "script-src http": {"script-src": ["http://x.example"]},
         }
         for label, csp in cases.items():
             with self.subTest(label):
@@ -917,6 +930,42 @@ class AppHooksValidationTest(unittest.TestCase):
         for locked in ["default-src 'self';", "object-src 'none';", "base-uri 'none';", "form-action 'none';"]:
             self.assertIn(locked, csp)
         self.assertTrue(csp.endswith("frame-ancestors 'none'"))
+
+    def test_script_src_starts_from_self_and_keeps_the_rest_locked(self):
+        csp = server.build_csp({"script-src": ["https://*.lib.example", "https://cdn.example"]})
+        self.assertIn("script-src 'self' https://*.lib.example https://cdn.example;", csp)
+        self.assertEqual(csp.count("script-src"), 1)
+        self.assertIn("default-src 'self';", csp)
+        self.assertNotIn("worker-src", csp)
+        self.assertLess(csp.index("script-src"), csp.index("object-src"))
+        self.assertTrue(csp.endswith("frame-ancestors 'none'"))
+
+    def test_referrer_policy_default_and_choices(self):
+        self.assertEqual(server.SECURITY_HEADERS["Referrer-Policy"], "no-referrer")
+        self.assertEqual(
+            server.REFERRER_POLICIES,
+            ("no-referrer", "same-origin", "strict-origin", "strict-origin-when-cross-origin"),
+        )
+        for policy in server.REFERRER_POLICIES:
+            with self.subTest(policy):
+                self.make(referrer_policy=policy)
+
+    def test_bad_referrer_policies_are_refused_at_startup(self):
+        # Each of these can send more than the origin, or over plain http.
+        for policy in [
+            "origin",
+            "origin-when-cross-origin",
+            "unsafe-url",
+            "no-referrer-when-downgrade",
+            "",
+            "strict-origin, unsafe-url",
+            "Strict-Origin",
+            5,
+            ["strict-origin"],
+        ]:
+            with self.subTest(policy):
+                with self.assertRaises(server.BadHooks):
+                    self.make(referrer_policy=policy)
 
 
 class AppRoutesHttpTest(unittest.TestCase):
@@ -982,6 +1031,7 @@ class AppRoutesHttpTest(unittest.TestCase):
             app_id="demo",
             routes=routes,
             csp={"img-src": ["https://img.example"]},
+            referrer_policy="strict-origin-when-cross-origin",
         )
         cls.port = cls.httpd.server_address[1]
         cls.base = f"http://127.0.0.1:{cls.port}"
@@ -1035,10 +1085,21 @@ class AppRoutesHttpTest(unittest.TestCase):
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{other.server_address[1]}/api/health") as r:
                     self.assertEqual(r.headers["Content-Security-Policy"], BASE_CSP)
+                    self.assertEqual(r.headers["Referrer-Policy"], "no-referrer")
             finally:
                 other.shutdown()
                 other.server_close()
                 other.store.close()
+
+    def test_the_apps_referrer_policy_is_on_every_reply_once(self):
+        for path in ["/", "/api/health", "/api/app/echo", "/api/nope"]:
+            with self.subTest(path):
+                try:
+                    with urllib.request.urlopen(self.base + path) as r:
+                        headers = r.headers
+                except urllib.error.HTTPError as err:
+                    headers = err.headers
+                self.assertEqual(headers.get_all("Referrer-Policy"), ["strict-origin-when-cross-origin"])
 
     def test_every_refusal_stops_before_the_app(self):
         tailnet = f"laptop.tail1234.ts.net:{self.port}"

@@ -17,8 +17,8 @@ API
                                                     "server_id": id, "head": highest cursor,
                                                     "after_id": id of the event at the cursor}
 
-An app adds its own routes under /api/app/ and CSP sources: main(routes=, csp=),
-see make_server and README "App routes and CSP". With main(authorize=fn), the
+An app adds its own routes under /api/app/, CSP sources and a referrer policy:
+main(routes=, csp=, referrer_policy=), see make_server and README "App routes and CSP". With main(authorize=fn), the
 core asks fn(headers) who is asking on every request (README "Who is asking"),
 and a pull page also has "received_by": who sent each event, in the same order.
 
@@ -98,9 +98,11 @@ BASE_CSP = (
     ("form-action", ("'none'",)),
     ("frame-ancestors", ("'none'",)),
 )
-# No script-src (a script from elsewhere can do anything the app can) and no
-# worker-src (workers must be same-origin anyway). Loosen only with a reason.
-CSP_EXTENDABLE = ("img-src", "connect-src", "font-src", "media-src", "style-src", "frame-src")
+# A script from elsewhere can do anything the app can, so script-src takes
+# https origins only (no 'unsafe-eval', 'unsafe-inline', blob: or nonce), for
+# an app that loads a vendor library, such as a maps SDK, from its own host.
+# No worker-src (workers must be same-origin anyway). Loosen only with a reason.
+CSP_EXTENDABLE = ("img-src", "connect-src", "font-src", "media-src", "style-src", "frame-src", "script-src")
 # An https origin, optionally with a leading *. and a port: nothing that could
 # end the directive (; or a space) or widen it (a keyword, a bare scheme, *).
 CSP_SOURCE_RE = re.compile(
@@ -137,6 +139,20 @@ def build_csp(extra=None):
             if src not in found:
                 found.append(src)
     return "; ".join(f"{d} {' '.join(srcs)}" for d, srcs in policy)
+
+
+# The default sends no Referer at all. An app may pick another policy from
+# this list, for an API key restricted by referrer: each sends at most the
+# origin to another site, and nothing over plain http. Not "origin",
+# "origin-when-cross-origin" (they send it over http too) or "unsafe-url" /
+# "no-referrer-when-downgrade" (they send the full URL to other sites).
+REFERRER_POLICIES = ("no-referrer", "same-origin", "strict-origin", "strict-origin-when-cross-origin")
+
+
+def check_referrer_policy(policy):
+    if not isinstance(policy, str) or policy not in REFERRER_POLICIES:
+        raise BadHooks(f"referrer_policy: {policy!r} is not one of {', '.join(REFERRER_POLICIES)}")
+    return policy
 
 
 SECURITY_HEADERS = {
@@ -569,6 +585,7 @@ class Handler(SimpleHTTPRequestHandler):
         app_version=VERSION,
         app_routes=None,
         csp=SECURITY_HEADERS["Content-Security-Policy"],
+        referrer_policy=SECURITY_HEADERS["Referrer-Policy"],
         authorize=None,
         **kwargs,
     ):
@@ -581,6 +598,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.quiet = quiet
         self.app_routes = app_routes or {}
         self.csp = csp
+        self.referrer_policy = referrer_policy
         super().__init__(*args, **kwargs)
 
     def log_message(self, format, *args):
@@ -683,8 +701,9 @@ class Handler(SimpleHTTPRequestHandler):
         return self.send_json(status, obj)
 
     def end_headers(self):
+        own = {"Content-Security-Policy": self.csp, "Referrer-Policy": self.referrer_policy}
         for k, v in SECURITY_HEADERS.items():
-            self.send_header(k, self.csp if k == "Content-Security-Policy" else v)
+            self.send_header(k, own.get(k, v))
         for k, v in getattr(self, "_extra_headers", {}).items():
             self.send_header(k, v)
         self._extra_headers = {}
@@ -915,13 +934,16 @@ def make_server(
     routes=None,
     csp=None,
     authorize=None,
+    referrer_policy="no-referrer",
 ):
     """routes: the app's factory routes(ctx) -> [Route, ...], called once here
     with an AppContext. csp: {directive: [https origins]} added to the base CSP.
+    referrer_policy: one of REFERRER_POLICIES (default no Referer at all).
     authorize: fn(headers) -> principal or None, asked on every request (see
     Handler.refuse_unknown and is_local). All are checked before anything
     opens: a mistake raises BadHooks."""
     policy = build_csp(csp)
+    check_referrer_policy(referrer_policy)
     if authorize is not None and not callable(authorize):
         raise BadHooks("authorize must be a function authorize(headers) -> principal (a short string) or None")
     db_path = Path(db_path)
@@ -942,6 +964,7 @@ def make_server(
         app_version=app_version,
         app_routes=app_routes,
         csp=policy,
+        referrer_policy=referrer_policy,
         authorize=authorize,
         directory=str(static_dir),
     )
@@ -979,8 +1002,8 @@ def serve_hint(port, tailnet):
     )
 
 
-# db_name, app_version, app_id, port, routes, csp and authorize come from the
-# app's server/server.py. See make_server for routes, csp and authorize.
+# db_name, app_version, app_id, port, routes, csp, authorize and referrer_policy
+# come from the app's server/server.py. See make_server for the hooks.
 def main(
     argv=None,
     *,
@@ -992,6 +1015,7 @@ def main(
     routes=None,
     csp=None,
     authorize=None,
+    referrer_policy="no-referrer",
 ):
     args = parse_args(argv, db_name=db_name, description=description, port=port)
     try:
@@ -1007,6 +1031,7 @@ def main(
             routes=routes,
             csp=csp,
             authorize=authorize,
+            referrer_policy=referrer_policy,
         )
     except BadHooks as err:
         sys.exit(f"server/server.py: {err}")
