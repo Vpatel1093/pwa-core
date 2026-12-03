@@ -232,9 +232,12 @@ class AppSettingsTest(unittest.TestCase):
         server.make_server = fake_make_server
         try:
             with self.assertRaises(SystemExit):
-                server.main([], csp={"img-src": ["https://img.example"]}, referrer_policy="strict-origin")
+                server.main(
+                    [], csp={"img-src": ["https://img.example"]}, referrer_policy="strict-origin", denied_page="d.html"
+                )
         finally:
             server.make_server = real
+        self.assertEqual(seen["denied_page"], "d.html")
         self.assertEqual(seen["referrer_policy"], "strict-origin")
         self.assertEqual(seen["csp"], {"img-src": ["https://img.example"]})
 

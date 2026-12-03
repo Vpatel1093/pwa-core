@@ -426,5 +426,123 @@ class NoHookTest(unittest.TestCase):
         self.assertEqual(calls[1].headers.get("tailscale-user-login"), "eve@example.com")
 
 
+DENIED = b"<!doctype html><title>Not on this list</title><p>Ask the owner to add you.</p>"
+
+
+class DeniedPageTest(unittest.TestCase):
+    """main(denied_page=...): a page load from someone the hook names no one
+    gets a 403 with the app's own HTML page, not JSON. /api/ stays JSON."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        static = Path(cls.tmp.name) / "app"
+        static.mkdir()
+        (static / "index.html").write_text("<!doctype html><title>t</title>")
+        (static / "denied.html").write_bytes(DENIED)
+        cls.httpd = server.make_server(
+            "127.0.0.1",
+            0,
+            Path(cls.tmp.name) / "e.db",
+            static,
+            allowed_hosts=[TAILNET],
+            quiet=True,
+            routes=lambda ctx: [server.Route("GET", "/api/app/whoami", lambda req: (200, {}))],
+            authorize=lambda headers: PEOPLE.get(headers.get("Tailscale-User-Login")),
+            denied_page="denied.html",
+        )
+        cls.static = static
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.httpd.store.close()
+        cls.tmp.cleanup()
+
+    request = base.HttpTest.request
+
+    def test_a_page_load_from_an_unknown_login_gets_the_apps_page(self):
+        for path in ["/", "/index.html", "/js/main.js", "/missing.js", "/?x=1"]:
+            with self.subTest(path):
+                status, headers, reply = self.request("GET", path, headers=via_serve("eve@example.com"))
+                self.assertEqual((status, reply), (403, DENIED))
+                self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
+                self.assertEqual(headers["Content-Length"], str(len(DENIED)))
+                self.assertIn("no-store", headers["Cache-Control"])
+                self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+                self.assertIn("default-src 'self'", headers["Content-Security-Policy"])
+
+    def test_head_gets_the_headers_only(self):
+        status, headers, reply = self.request("HEAD", "/", headers=via_serve("eve@example.com"))
+        self.assertEqual((status, reply, headers["Content-Type"]), (403, b"", "text/html; charset=utf-8"))
+
+    def test_the_api_stays_json(self):
+        for method, path, body in [
+            ("GET", "/api/health", None),
+            ("GET", "/api/events?after=0", None),
+            ("GET", "/api/app/whoami", None),
+            ("GET", "/api/nope", None),
+            ("POST", "/api/events", {"events": []}),
+            ("POST", "/", {}),
+        ]:
+            with self.subTest(f"{method} {path}"):
+                status, headers, reply = self.request(method, path, body, headers=via_serve("eve@example.com"))
+                self.assertEqual((status, json.loads(reply)), (403, {"error": "not allowed"}))
+                self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+
+    def test_a_known_login_and_a_local_client_get_the_app(self):
+        for headers in [via_serve("alice@example.com"), {}]:
+            status, _, reply = self.request("GET", "/", headers=headers)
+            self.assertEqual((status, reply), (200, b"<!doctype html><title>t</title>"))
+
+    def test_the_page_is_read_once_at_startup(self):
+        (self.static / "denied.html").write_bytes(b"changed")
+        try:
+            self.assertEqual(self.request("GET", "/", headers=via_serve("eve@x"))[2], DENIED)
+        finally:
+            (self.static / "denied.html").write_bytes(DENIED)
+
+
+class DeniedPageValidationTest(unittest.TestCase):
+    def test_a_bad_denied_page_stops_the_server_before_the_database_opens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            static = Path(tmp) / "app"
+            (static / "sub").mkdir(parents=True)
+            (static / "denied.html").write_text("<p>no</p>")
+            (static / "sub" / "deep.html").write_text("<p>no</p>")
+            (static / "big.html").write_bytes(b"x" * (64 * 1024 + 1))
+            (static / "denied.txt").write_text("no")
+            (Path(tmp) / "outside.html").write_text("<p>no</p>")
+            for bad in ["missing.html", "../outside.html", "/denied.html", "denied.txt", "sub", "big.html", 3, ""]:
+                with self.subTest(bad):
+                    with self.assertRaises(server.BadHooks):
+                        server.make_server(
+                            "127.0.0.1",
+                            0,
+                            Path(tmp) / "e.db",
+                            static,
+                            quiet=True,
+                            authorize=lambda h: None,
+                            denied_page=bad,
+                        )
+            self.assertFalse((Path(tmp) / "e.db").exists())
+            with self.assertRaises(server.BadHooks):  # it only means something with a hook
+                server.make_server("127.0.0.1", 0, Path(tmp) / "e.db", static, quiet=True, denied_page="denied.html")
+            httpd = server.make_server(
+                "127.0.0.1",
+                0,
+                Path(tmp) / "e.db",
+                static,
+                quiet=True,
+                authorize=lambda h: None,
+                denied_page="sub/deep.html",
+            )
+            httpd.server_close()
+            httpd.store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

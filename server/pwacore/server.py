@@ -277,6 +277,31 @@ def check_principal(who):
     raise ValueError(f"authorize returned {who!r}: it must return None or a short printable string")
 
 
+MAX_DENIED_PAGE = 64 * 1024
+
+
+def read_denied_page(name, static_dir, authorize):
+    """The bytes of the app's denied_page, read once at startup, or None.
+    name is a path inside static_dir ending in .html. The person it is for
+    can't load anything else from the app, so it must stand alone: no
+    scripts, styles or images from the app, and the CSP allows no inline
+    script or style."""
+    if name is None:
+        return None
+    if authorize is None:
+        raise BadHooks("denied_page needs an authorize hook: without one, no one is refused")
+    if not isinstance(name, str) or not name.endswith(".html") or name.startswith("/"):
+        raise BadHooks(f"denied_page must be a path such as 'denied.html' in the app folder, not {name!r}")
+    root = Path(static_dir).resolve()
+    path = (root / name).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        raise BadHooks(f"denied_page {name!r} is not a file in the app folder")
+    data = path.read_bytes()
+    if len(data) > MAX_DENIED_PAGE:
+        raise BadHooks(f"denied_page {name!r} is over {MAX_DENIED_PAGE // 1024} KB")
+    return data
+
+
 def build_routes(routes, ctx):
     """Call the app's factory and check what it returns: {path: {method: fn}}."""
     if routes is None:
@@ -591,10 +616,12 @@ class Handler(SimpleHTTPRequestHandler):
         csp=SECURITY_HEADERS["Content-Security-Policy"],
         referrer_policy=SECURITY_HEADERS["Referrer-Policy"],
         authorize=None,
+        denied_page=None,
         **kwargs,
     ):
         self.store = store
         self.authorize = authorize
+        self.denied_page = denied_page
         self.principal = None
         self.request_headers = NO_HEADERS
         self.app_version = app_version
@@ -655,10 +682,26 @@ class Handler(SimpleHTTPRequestHandler):
         if who is None:
             if self.command == "POST":
                 self.close_connection = True  # the body is unread
-            self.send_json(HTTPStatus.FORBIDDEN, {"error": "not allowed"})
+            if self.denied_page is not None and self.command in ("GET", "HEAD") and not self.is_api():
+                self.send_denied_page()
+            else:
+                self.send_json(HTTPStatus.FORBIDDEN, {"error": "not allowed"})
             return True
         self.principal = who
         return False
+
+    def is_api(self):
+        return urlsplit(self.path).path.startswith("/api/")
+
+    def send_denied_page(self):
+        """The app's denied_page: a 403 with the HTML read at startup."""
+        self.send_response(HTTPStatus.FORBIDDEN)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(self.denied_page)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(self.denied_page)
 
     def refuse_cross_site(self):
         """App routes only: refuse a request a page on another site made. An
@@ -939,17 +982,21 @@ def make_server(
     csp=None,
     authorize=None,
     referrer_policy="no-referrer",
+    denied_page=None,
 ):
     """routes: the app's factory routes(ctx) -> [Route, ...], called once here
     with an AppContext. csp: {directive: [https origins]} added to the base CSP.
     referrer_policy: one of REFERRER_POLICIES (default no Referer at all).
     authorize: fn(headers) -> principal or None, asked on every request (see
-    Handler.refuse_unknown and is_local). All are checked before anything
-    opens: a mistake raises BadHooks."""
+    Handler.refuse_unknown and is_local). denied_page: an HTML file in
+    static_dir, sent with the 403 for a page load the hook refuses (see
+    read_denied_page). All are checked before anything opens: a mistake
+    raises BadHooks."""
     policy = build_csp(csp)
     check_referrer_policy(referrer_policy)
     if authorize is not None and not callable(authorize):
         raise BadHooks("authorize must be a function authorize(headers) -> principal (a short string) or None")
+    denied = read_denied_page(denied_page, static_dir, authorize)
     db_path = Path(db_path)
     # The store first: it makes data/ and refuses another app's database, so the
     # app's factory only ever runs beside this app's own.
@@ -970,6 +1017,7 @@ def make_server(
         csp=policy,
         referrer_policy=referrer_policy,
         authorize=authorize,
+        denied_page=denied,
         directory=str(static_dir),
     )
     httpd = CappedServer((host, port), handler, max_connections=max_connections)
@@ -1006,8 +1054,8 @@ def serve_hint(port, tailnet):
     )
 
 
-# db_name, app_version, app_id, port, routes, csp, authorize and referrer_policy
-# come from the app's server/server.py. See make_server for the hooks.
+# db_name, app_version, app_id, port, routes, csp, authorize, referrer_policy and
+# denied_page come from the app's server/server.py. See make_server for the hooks.
 def main(
     argv=None,
     *,
@@ -1020,6 +1068,7 @@ def main(
     csp=None,
     authorize=None,
     referrer_policy="no-referrer",
+    denied_page=None,
 ):
     args = parse_args(argv, db_name=db_name, description=description, port=port)
     try:
@@ -1036,6 +1085,7 @@ def main(
             csp=csp,
             authorize=authorize,
             referrer_policy=referrer_policy,
+            denied_page=denied_page,
         )
     except BadHooks as err:
         sys.exit(f"server/server.py: {err}")
