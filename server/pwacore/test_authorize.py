@@ -6,6 +6,8 @@ copy the client sent). A tagged device or a funnel request gets no login. So
 the tests fake serve by sending those headers from loopback.
 """
 
+import base64
+import hashlib
 import http.client
 import json
 import tempfile
@@ -473,7 +475,7 @@ class DeniedPageTest(unittest.TestCase):
                 self.assertEqual(headers["Content-Length"], str(len(DENIED)))
                 self.assertIn("no-store", headers["Cache-Control"])
                 self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
-                self.assertIn("default-src 'self'", headers["Content-Security-Policy"])
+                self.assertEqual(headers["Content-Security-Policy"], server.build_csp(), "no <style>, no hash")
 
     def test_head_gets_the_headers_only(self):
         status, headers, reply = self.request("HEAD", "/", headers=via_serve("eve@example.com"))
@@ -504,6 +506,122 @@ class DeniedPageTest(unittest.TestCase):
             self.assertEqual(self.request("GET", "/", headers=via_serve("eve@x"))[2], DENIED)
         finally:
             (self.static / "denied.html").write_bytes(DENIED)
+
+
+def style_hash(text):
+    """The CSP hash source a browser matches against an inline <style> block."""
+    return "'sha256-" + base64.b64encode(hashlib.sha256(text.encode()).digest()).decode() + "'"
+
+
+def directive(policy, name):
+    """The sources of one CSP directive, or None if the policy has none."""
+    for part in policy.split("; "):
+        if part.split(" ", 1)[0] == name:
+            return part.split(" ")[1:]
+    return None
+
+
+STYLED = (
+    b"<!doctype html><title>Not on this list</title>"
+    b"<style>body{color:red}</style>"
+    b'<STYLE media="screen">\r\np{margin:0}\r\n</STYLE >'
+    b"<style>body{color:red}</style>"
+    b'<p style="color:blue">Ask the owner to add you.</p>'
+)
+STYLE_HASHES = [
+    "'sha256-FcQqt3aNlV7AZnGV4zkQRVeCeJOxbMPnQSx258L803E='",  # body{color:red}, from openssl
+    style_hash("\np{margin:0}\n"),  # a browser reads CRLF as LF before it hashes
+]
+
+
+class DeniedPageStyleTest(unittest.TestCase):
+    """The denied page may style itself with its own inline <style> blocks:
+    the 403 that carries it adds each block's sha256 hash to style-src. The
+    person it is for can load no stylesheet from the app. Nothing wider:
+    no 'unsafe-inline', no style attribute, and every other reply keeps the
+    app's policy."""
+
+    def serve(self, page, csp=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        static = Path(tmp.name) / "app"
+        static.mkdir()
+        (static / "index.html").write_text("<!doctype html><title>t</title>")
+        (static / "denied.html").write_bytes(page)
+        httpd = server.make_server(
+            "127.0.0.1",
+            0,
+            Path(tmp.name) / "e.db",
+            static,
+            allowed_hosts=[TAILNET],
+            quiet=True,
+            csp=csp,
+            authorize=lambda headers: PEOPLE.get(headers.get("Tailscale-User-Login")),
+            denied_page="denied.html",
+        )
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.store.close)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        return server.build_csp(csp)
+
+    request = base.HttpTest.request
+
+    def csp(self, method, path, login):
+        status, headers, _ = self.request(method, path, headers=via_serve(login))
+        return status, headers["Content-Security-Policy"]
+
+    def test_the_403_page_gets_its_own_style_hashes_in_style_src(self):
+        app_policy = self.serve(STYLED)
+        for method in ["GET", "HEAD"]:
+            with self.subTest(method):
+                status, policy = self.csp(method, "/", "eve@example.com")
+                self.assertEqual(status, 403)
+                self.assertEqual(directive(policy, "style-src"), ["'self'", *STYLE_HASHES])
+                # Every other directive is the app's, unchanged and in place.
+                self.assertEqual(
+                    [p for p in policy.split("; ") if not p.startswith("style-src ")], app_policy.split("; ")
+                )
+                self.assertNotIn("unsafe", policy)
+
+    def test_every_other_reply_keeps_the_apps_policy(self):
+        app_policy = self.serve(STYLED)
+        for method, path, login, status in [
+            ("GET", "/", "alice@example.com", 200),
+            ("GET", "/api/health", "eve@example.com", 403),
+            ("GET", "/api/health", "alice@example.com", 200),
+        ]:
+            with self.subTest(f"{method} {path} {login}"):
+                self.assertEqual(self.csp(method, path, login), (status, app_policy))
+        # And the next 403 page from the same server still gets its hashes.
+        self.assertIn(STYLE_HASHES[0], self.csp("GET", "/", "eve@example.com")[1])
+
+    def test_the_apps_style_sources_stay(self):
+        self.serve(STYLED, csp={"style-src": ["https://fonts.example.com"]})
+        policy = self.csp("GET", "/", "eve@example.com")[1]
+        self.assertEqual(directive(policy, "style-src"), ["'self'", "https://fonts.example.com", *STYLE_HASHES])
+
+    def test_a_page_with_no_style_block_keeps_the_apps_policy(self):
+        app_policy = self.serve(DENIED)
+        self.assertEqual(self.csp("GET", "/", "eve@example.com"), (403, app_policy))
+
+
+class DeniedPageStyleHashTest(unittest.TestCase):
+    def test_hashes_follow_what_a_browser_hashes(self):
+        for page, hashes in [
+            (b"<p>no style</p>", []),
+            (b"<style></style>", [style_hash("")]),
+            (b"<style>a{}</style><style>a{}</style>", [style_hash("a{}")]),
+            (b"<style>a\rb</style>", [style_hash("a\nb")]),
+            (b"<style>a\0b</style>", [style_hash("a�b")]),
+            (b"<style>\xff</style>", [style_hash("�")]),  # bad UTF-8 reads as U+FFFD
+            ("<style>p::before{content:'é'}</style>".encode(), [style_hash("p::before{content:'é'}")]),
+            (b"<styles>x</styles><stylex>y</style>", []),
+            (b"<style\n type='text/css'>x</style\t>", [style_hash("x")]),
+        ]:
+            with self.subTest(page):
+                self.assertEqual(server.style_hashes(page), hashes)
 
 
 class DeniedPageValidationTest(unittest.TestCase):

@@ -39,6 +39,8 @@ and POSTs from another origin are refused.
 """
 
 import argparse
+import base64
+import hashlib
 import ipaddress
 import json
 import queue
@@ -284,8 +286,9 @@ def read_denied_page(name, static_dir, authorize):
     """The bytes of the app's denied_page, read once at startup, or None.
     name is a path inside static_dir ending in .html. The person it is for
     can't load anything else from the app, so it must stand alone: no
-    scripts, styles or images from the app, and the CSP allows no inline
-    script or style."""
+    scripts, stylesheets or images from the app. The 403 that carries it
+    lets its own inline <style> blocks in (denied_page_csp); no inline
+    script, and no style attribute."""
     if name is None:
         return None
     if authorize is None:
@@ -300,6 +303,48 @@ def read_denied_page(name, static_dir, authorize):
     if len(data) > MAX_DENIED_PAGE:
         raise BadHooks(f"denied_page {name!r} is over {MAX_DENIED_PAGE // 1024} KB")
     return data
+
+
+# An inline <style> block as a browser's HTML parser finds it: the element's
+# text ends at the first </style followed by a space, / or >.
+STYLE_BLOCK_RE = re.compile(rb"<style(?:[\t\n\f\r /][^>]*)?>(.*?)</style[\t\n\f\r />]", re.IGNORECASE | re.DOTALL)
+
+
+def style_hashes(page):
+    """The CSP hash source ('sha256-...') of each inline <style> block in page
+    (bytes), in page order, each once. A browser hashes the text as it parsed
+    it, so this does too: UTF-8 (a bad byte reads as U+FFFD), CR LF and CR
+    read as LF, NUL as U+FFFD. A block it reads differently gets no match,
+    and the browser skips that block: never more than the page's own text."""
+    hashes = []
+    for m in STYLE_BLOCK_RE.finditer(page):
+        text = m.group(1).decode("utf-8", "replace")
+        text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\0", "\ufffd")
+        source = "'sha256-" + base64.b64encode(hashlib.sha256(text.encode()).digest()).decode() + "'"
+        if source not in hashes:
+            hashes.append(source)
+    return hashes
+
+
+def denied_page_csp(page, policy):
+    """The CSP for the 403 that carries the denied page: the app's policy
+    with the page's own style hashes added to style-src (a style-src the
+    app has none of starts from 'self', as in build_csp). The person it is
+    for can load no stylesheet from the app, so the page styles itself
+    inline. Only those exact blocks: no 'unsafe-inline', no style attribute
+    ('unsafe-hashes'), no inline script. A page with no <style> block keeps
+    the app's policy as it is."""
+    hashes = style_hashes(page)
+    if not hashes:
+        return policy
+    parts = policy.split("; ")
+    names = [part.split(" ", 1)[0] for part in parts]
+    if "style-src" in names:
+        i = names.index("style-src")
+        parts[i] = " ".join([parts[i], *hashes])
+    else:  # before the locked object-src ... frame-ancestors, as build_csp adds one
+        parts.insert(names.index("object-src"), " ".join(["style-src", "'self'", *hashes]))
+    return "; ".join(parts)
 
 
 def build_routes(routes, ctx):
@@ -617,11 +662,14 @@ class Handler(SimpleHTTPRequestHandler):
         referrer_policy=SECURITY_HEADERS["Referrer-Policy"],
         authorize=None,
         denied_page=None,
+        denied_csp=None,
         **kwargs,
     ):
         self.store = store
         self.authorize = authorize
         self.denied_page = denied_page
+        self.denied_csp = csp if denied_csp is None else denied_csp
+        self._reply_csp = None
         self.principal = None
         self.request_headers = NO_HEADERS
         self.app_version = app_version
@@ -694,11 +742,13 @@ class Handler(SimpleHTTPRequestHandler):
         return urlsplit(self.path).path.startswith("/api/")
 
     def send_denied_page(self):
-        """The app's denied_page: a 403 with the HTML read at startup."""
+        """The app's denied_page: a 403 with the HTML read at startup, and
+        the CSP that lets its own <style> blocks in (denied_page_csp)."""
         self.send_response(HTTPStatus.FORBIDDEN)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(self.denied_page)))
         self.send_header("Cache-Control", "no-store")
+        self._reply_csp = self.denied_csp  # this reply only: end_headers clears it
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(self.denied_page)
@@ -748,7 +798,8 @@ class Handler(SimpleHTTPRequestHandler):
         return self.send_json(status, obj)
 
     def end_headers(self):
-        own = {"Content-Security-Policy": self.csp, "Referrer-Policy": self.referrer_policy}
+        csp, self._reply_csp = self._reply_csp or self.csp, None
+        own = {"Content-Security-Policy": csp, "Referrer-Policy": self.referrer_policy}
         for k, v in SECURITY_HEADERS.items():
             self.send_header(k, own.get(k, v))
         for k, v in getattr(self, "_extra_headers", {}).items():
@@ -990,7 +1041,7 @@ def make_server(
     authorize: fn(headers) -> principal or None, asked on every request (see
     Handler.refuse_unknown and is_local). denied_page: an HTML file in
     static_dir, sent with the 403 for a page load the hook refuses (see
-    read_denied_page). All are checked before anything opens: a mistake
+    read_denied_page and denied_page_csp). All are checked before anything opens: a mistake
     raises BadHooks."""
     policy = build_csp(csp)
     check_referrer_policy(referrer_policy)
@@ -1018,6 +1069,7 @@ def make_server(
         referrer_policy=referrer_policy,
         authorize=authorize,
         denied_page=denied,
+        denied_csp=None if denied is None else denied_page_csp(denied, policy),
         directory=str(static_dir),
     )
     httpd = CappedServer((host, port), handler, max_connections=max_connections)
